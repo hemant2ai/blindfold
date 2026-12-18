@@ -16,9 +16,11 @@ An open-source Rust safety layer for live desktop & Android (`adb`/`scrcpy`) com
 cargo test
 cargo run -- check "Chrome" click 100
 cargo run -- check "1Password Vault" click 100   # blocked
+cargo run -- active-window                       # live Windows foreground check
+cargo run -- redact-bmp in.bmp out.bmp 10 10 120 40
 cargo run -- redact-demo
 ```
 
-## Honest Scope (v0.1.0)
-- **Implemented & tested:** Policy engine (window allowlist/denylist, secret-typing guard, rate cap), RGBA frame region redaction, double-Esc kill-switch state machine, and capability-gated `adb` dry-run/dispatch.
+## Honest Scope (v0.2.0)
+- **Implemented & tested:** Policy engine (window allowlist/denylist, secret-typing guard, rate cap), RGBA & 32-bit `.bmp` frame region redaction, live Windows foreground window policy check (`active-window`), double-Esc kill-switch state machine, `mcp` stdio JSON-RPC server, and capability-gated `adb` dry-run/dispatch.
 - **Not yet implemented:** Native Windows DXGI Desktop Duplication capture loop, live `scrcpy` H.264 stream decoder, and OCR-based automatic PII bounding-box detection.
