@@ -1,4 +1,4 @@
-//! Double-Escape hardware kill-switch state machine.
+//! One-way process kill-switch state machine.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,11 +20,13 @@ impl KillSwitch {
         }
     }
 
-    /// Record an Escape keypress; two presses within `window` permanently trip the switch.
+    /// Record an Escape keypress; two presses within `window` trip the switch.
+    ///
+    /// This method is not connected to an operating-system keyboard hook.
     pub fn record_escape(&self, now: Instant) -> bool {
         let mut guard = self.last_esc.lock().unwrap();
         if let Some(prev) = *guard {
-            if now.duration_since(prev) <= self.window {
+            if now.saturating_duration_since(prev) <= self.window {
                 self.tripped.store(true, Ordering::SeqCst);
                 *guard = None;
                 return true;
@@ -36,11 +38,6 @@ impl KillSwitch {
 
     pub fn trip(&self) {
         self.tripped.store(true, Ordering::SeqCst);
-    }
-
-    pub fn reset(&self) {
-        self.tripped.store(false, Ordering::SeqCst);
-        *self.last_esc.lock().unwrap() = None;
     }
 
     pub fn is_tripped(&self) -> bool {

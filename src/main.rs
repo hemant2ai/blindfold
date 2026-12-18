@@ -2,94 +2,46 @@ use std::env;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::process;
-use std::time::Instant;
 
-use blindfold::bridge::dispatch_android_action;
-use blindfold::killswitch::KillSwitch;
+use blindfold::mcp::McpServer;
 use blindfold::platform::get_windows_foreground_title;
 use blindfold::policy::{ActionKind, PolicyConfig, PolicyDecision, PolicyEngine};
 use blindfold::redact::{RedactRegion, RgbaFrame};
 
 fn print_help() {
     println!(
-        "blindfold 0.2.0 — Capability-gated computer-use safety runtime (Windows + Android adb/scrcpy)\n\n\
+        "blindfold {} — policy and frame-redaction utilities\n\n\
          USAGE:\n  \
-         blindfold check <WINDOW> <click|type> <ARG>\n  \
+         blindfold check <WINDOW_LABEL> <click|type> <ARG>\n  \
          blindfold active-window\n  \
          blindfold redact-bmp <IN.bmp> <OUT.bmp> <X> <Y> <W> <H>\n  \
          blindfold redact-demo\n  \
-         blindfold mcp"
+         blindfold mcp",
+        env!("CARGO_PKG_VERSION")
     );
 }
 
-fn extract_json_id(line: &str) -> String {
-    if let Some(pos) = line.find("\"id\"") {
-        let rest = &line[pos + 4..];
-        if let Some(colon) = rest.find(':') {
-            let after = rest[colon + 1..].trim_start();
-            let end = after.find(|c: char| c == ',' || c == '}').unwrap_or(after.len());
-            let tok = after[..end].trim();
-            if !tok.is_empty() {
-                return tok.to_string();
-            }
-        }
-    }
-    "null".to_string()
-}
-
-fn run_mcp_stdio() {
+fn run_mcp_stdio() -> io::Result<()> {
     let stdin = io::stdin();
-    let mut stdout = io::stdout();
-    let mut engine = PolicyEngine::new(PolicyConfig::default());
-    let ks = KillSwitch::new(800);
+    let mut stdout = io::stdout().lock();
+    let mut server = McpServer::new();
+    let mut line = String::new();
+    let mut input = stdin.lock();
 
-    for line in stdin.lock().lines().map_while(Result::ok) {
-        let t = line.trim();
-        if t.is_empty() {
+    loop {
+        line.clear();
+        if input.read_line(&mut line)? == 0 {
+            break;
+        }
+        if line.trim().is_empty() {
             continue;
         }
-        let id = extract_json_id(t);
-        let resp = if t.contains("\"initialize\"") {
-            format!(
-                r#"{{"jsonrpc":"2.0","id":{},"result":{{"protocolVersion":"2024-11-05","serverInfo":{{"name":"blindfold","version":"0.2.0"}},"capabilities":{{"tools":{{}}}}}}}}"#,
-                id
-            )
-        } else if t.contains("\"tools/list\"") {
-            format!(
-                r#"{{"jsonrpc":"2.0","id":{},"result":{{"tools":[{{"name":"policy_check","description":"Check window allowlist and secret-typing policy"}},{{"name":"trip_killswitch","description":"Immediately halt all UI actions"}},{{"name":"reset_killswitch","description":"Reset hardware kill-switch"}}]}}}}"#,
-                id
-            )
-        } else if t.contains("\"trip_killswitch\"") {
-            ks.trip();
-            format!(
-                r#"{{"jsonrpc":"2.0","id":{},"result":{{"content":[{{"type":"text","text":"Kill-switch tripped: all UI actions blocked"}}]}}}}"#,
-                id
-            )
-        } else if t.contains("\"reset_killswitch\"") {
-            ks.reset();
-            format!(
-                r#"{{"jsonrpc":"2.0","id":{},"result":{{"content":[{{"type":"text","text":"Kill-switch reset"}}]}}}}"#,
-                id
-            )
-        } else if ks.is_tripped() {
-            format!(
-                r#"{{"jsonrpc":"2.0","id":{},"result":{{"content":[{{"type":"text","text":"BLOCKED: kill-switch tripped"}}]}}}}"#,
-                id
-            )
-        } else {
-            let dec = engine.evaluate("Chrome", &ActionKind::Click { x: 0, y: 0 }, Instant::now());
-            let txt = match dec {
-                PolicyDecision::Allow => "ALLOW".to_string(),
-                PolicyDecision::Deny(r) => format!("DENY: {}", r.replace('"', "'")),
-            };
-            format!(
-                r#"{{"jsonrpc":"2.0","id":{},"result":{{"content":[{{"type":"text","text":"{}"}}]}}}}"#,
-                id, txt
-            )
-        };
-        let _ = writeln!(stdout, "{}", resp);
-        let _ = stdout.flush();
+        if let Some(response) = server.handle_line(&line) {
+            writeln!(stdout, "{response}")?;
+            stdout.flush()?;
+        }
     }
+    Ok(())
 }
 
 fn main() {
@@ -99,15 +51,20 @@ fn main() {
         return;
     }
     match args[0].as_str() {
-        "mcp" => run_mcp_stdio(),
+        "mcp" => {
+            if let Err(error) = run_mcp_stdio() {
+                eprintln!("MCP stdio error: {error}");
+                process::exit(1);
+            }
+        }
         "active-window" => match get_windows_foreground_title() {
             Ok(title) => {
-                let mut eng = PolicyEngine::new(PolicyConfig::default());
-                let dec = eng.evaluate(&title, &ActionKind::Click { x: 0, y: 0 }, Instant::now());
-                println!("window={:?} decision={:?}", title, dec);
+                let engine = PolicyEngine::new(PolicyConfig::default());
+                let decision = engine.evaluate_policy(&title, &ActionKind::Click { x: 0, y: 0 });
+                println!("window={:?} decision={:?}", title, decision);
             }
-            Err(e) => {
-                eprintln!("Error querying active window: {}", e);
+            Err(error) => {
+                eprintln!("Error querying active window: {error}");
                 process::exit(1);
             }
         },
@@ -116,25 +73,59 @@ fn main() {
                 eprintln!("Usage: blindfold redact-bmp <IN.bmp> <OUT.bmp> <X> <Y> <W> <H>");
                 process::exit(2);
             }
-            let data = fs::read(&args[1]).unwrap_or_else(|e| {
-                eprintln!("Failed to read '{}': {}", args[1], e);
+            let data = fs::read(&args[1]).unwrap_or_else(|error| {
+                eprintln!("Failed to read '{}': {error}", args[1]);
                 process::exit(1);
             });
-            let mut frame = RgbaFrame::from_bmp_bytes(&data).unwrap_or_else(|e| {
-                eprintln!("BMP decode error: {}", e);
+            let mut frame = RgbaFrame::from_bmp_bytes(&data).unwrap_or_else(|error| {
+                eprintln!("BMP decode error: {error}");
                 process::exit(1);
             });
-            let x: u32 = args[3].parse().expect("X must be u32");
-            let y: u32 = args[4].parse().expect("Y must be u32");
-            let width: u32 = args[5].parse().expect("W must be u32");
-            let height: u32 = args[6].parse().expect("H must be u32");
-            frame.redact_region(RedactRegion { x, y, width, height });
-            fs::write(&args[2], frame.to_bmp_bytes()).expect("Failed to write output BMP");
-            println!("Redacted region ({}, {}, {}x{}) -> {}", x, y, width, height, args[2]);
+            let parse = |value: &str, name: &str| {
+                value.parse::<u32>().unwrap_or_else(|error| {
+                    eprintln!("{name} must be a non-negative integer: {error}");
+                    process::exit(2);
+                })
+            };
+            let x = parse(&args[3], "X");
+            let y = parse(&args[4], "Y");
+            let width = parse(&args[5], "W");
+            let height = parse(&args[6], "H");
+            if let Err(error) = frame.redact_region(RedactRegion {
+                x,
+                y,
+                width,
+                height,
+            }) {
+                eprintln!("BMP redaction error: {error}");
+                process::exit(1);
+            }
+            let encoded = frame.to_bmp_bytes().unwrap_or_else(|error| {
+                eprintln!("BMP encode error: {error}");
+                process::exit(1);
+            });
+            fs::write(&args[2], encoded).unwrap_or_else(|error| {
+                eprintln!("Failed to write '{}': {error}", args[2]);
+                process::exit(1);
+            });
+            println!(
+                "Redacted region ({x}, {y}, {width}x{height}) -> {}",
+                args[2]
+            );
         }
         "redact-demo" => {
-            let mut frame = RgbaFrame::new(64, 64, [255, 255, 255, 255]);
-            frame.redact_region(RedactRegion { x: 10, y: 10, width: 20, height: 10 });
+            let mut frame = RgbaFrame::new(64, 64, [255, 255, 255, 255]).unwrap_or_else(|error| {
+                eprintln!("Failed to create demo frame: {error}");
+                process::exit(1);
+            });
+            frame
+                .redact_region(RedactRegion {
+                    x: 10,
+                    y: 10,
+                    width: 20,
+                    height: 10,
+                })
+                .expect("valid demo redaction region");
             println!(
                 "Redacted 64x64 frame: center_pixel={:?}, corner_pixel={:?}",
                 frame.pixel_at(15, 15),
@@ -143,29 +134,30 @@ fn main() {
         }
         "check" => {
             if args.len() < 4 {
-                eprintln!("Usage: blindfold check <WINDOW> <click|type> <ARG>");
+                eprintln!("Usage: blindfold check <WINDOW_LABEL> <click|type> <ARG>");
                 process::exit(2);
             }
-            let win = &args[1];
-            let kind = &args[2];
-            let arg = &args[3];
-            let mut engine = PolicyEngine::new(PolicyConfig::default());
-            let ks = KillSwitch::new(800);
-            let action = if kind == "type" {
-                ActionKind::TypeText { text: arg.clone() }
-            } else {
-                ActionKind::Click { x: 100, y: 100 }
+            let action = match args[2].as_str() {
+                "type" => ActionKind::TypeText {
+                    text: args[3].clone(),
+                },
+                "click" => ActionKind::Click { x: 100, y: 100 },
+                other => {
+                    eprintln!("Unsupported action kind: {other}");
+                    process::exit(2);
+                }
             };
-            match dispatch_android_action(&mut engine, &ks, win, &action, true) {
-                Ok(msg) => println!("ALLOW: {}", msg),
-                Err(msg) => {
-                    eprintln!("{}", msg);
+            let engine = PolicyEngine::new(PolicyConfig::default());
+            match engine.evaluate_policy(&args[1], &action) {
+                PolicyDecision::Allow => println!("ALLOW: policy accepted the supplied label"),
+                PolicyDecision::Deny(reason) => {
+                    eprintln!("BLOCKED: {reason}");
                     process::exit(1);
                 }
             }
         }
         other => {
-            eprintln!("Unknown subcommand: {}", other);
+            eprintln!("Unknown subcommand: {other}");
             process::exit(2);
         }
     }
