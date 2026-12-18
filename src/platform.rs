@@ -32,8 +32,8 @@ $sb.ToString()
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Query focused app/window via `adb shell dumpsys window`.
-pub fn get_android_focused_window() -> Result<String, String> {
+/// Query the foreground Android package via `adb shell dumpsys window`.
+pub fn get_android_foreground_package() -> Result<String, String> {
     let out = Command::new("adb")
         .args(["shell", "dumpsys", "window", "windows"])
         .output()
@@ -41,11 +41,50 @@ pub fn get_android_focused_window() -> Result<String, String> {
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    for line in stdout.lines() {
-        if line.contains("mCurrentFocus") || line.contains("mFocusedApp") {
-            return Ok(line.trim().to_string());
+    parse_android_focused_package(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Parse the package identity from the `mCurrentFocus` entry in dumpsys output.
+pub fn parse_android_focused_package(output: &str) -> Result<String, String> {
+    let line = output
+        .lines()
+        .find(|line| line.contains("mCurrentFocus"))
+        .ok_or_else(|| "adb output did not contain mCurrentFocus".to_string())?;
+    for token in line.split_whitespace() {
+        let Some((candidate, _activity)) = token.split_once('/') else {
+            continue;
+        };
+        let package = candidate.trim_matches(|character: char| {
+            !character.is_ascii_alphanumeric() && character != '.' && character != '_'
+        });
+        if package.contains('.')
+            && package.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '.' | '_')
+            })
+            && package
+                .chars()
+                .next()
+                .is_some_and(|character| character.is_ascii_alphabetic())
+        {
+            return Ok(package.to_string());
         }
     }
-    Ok("Unknown".into())
+    Err("could not parse a package identity from mCurrentFocus".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_android_foreground_package_and_fails_closed() {
+        let output =
+            "mCurrentFocus=Window{a1b2 u0 com.android.chrome/com.google.android.apps.chrome.Main}";
+        assert_eq!(
+            parse_android_focused_package(output).unwrap(),
+            "com.android.chrome"
+        );
+        assert!(parse_android_focused_package("mCurrentFocus=null").is_err());
+        assert!(parse_android_focused_package("mFocusedApp=some.package/.Main").is_err());
+    }
 }

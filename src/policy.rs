@@ -28,7 +28,14 @@ pub struct PolicyConfig {
 impl Default for PolicyConfig {
     fn default() -> Self {
         Self {
-            allow_windows: vec!["Visual Studio Code".into(), "Chrome".into(), "Notepad".into()],
+            allow_windows: vec![
+                "Visual Studio Code".into(),
+                "Chrome".into(),
+                "Notepad".into(),
+                "com.android.chrome".into(),
+                "com.google.android.apps.chrome".into(),
+                "com.microsoft.emmx".into(),
+            ],
             deny_windows: vec![
                 "1Password".into(),
                 "Bitwarden".into(),
@@ -37,6 +44,10 @@ impl Default for PolicyConfig {
                 "PowerShell".into(),
                 "Terminal".into(),
                 "Settings".into(),
+                "com.agilebits.onepassword".into(),
+                "com.x8bit.bitwarden".into(),
+                "com.android.settings".into(),
+                "com.termux".into(),
             ],
             max_actions_per_minute: 120,
             block_secret_typing: true,
@@ -58,25 +69,28 @@ impl PolicyEngine {
     }
 
     pub fn is_window_sensitive(&self, window_title: &str) -> bool {
-        let lower = window_title.to_lowercase();
         self.cfg
             .deny_windows
             .iter()
-            .any(|d| lower.contains(&d.to_lowercase()))
+            .any(|deny| window_title.eq_ignore_ascii_case(deny))
     }
 
     pub fn is_window_allowed(&self, window_title: &str) -> bool {
         if self.is_window_sensitive(window_title) {
             return false;
         }
-        let lower = window_title.to_lowercase();
         self.cfg
             .allow_windows
             .iter()
-            .any(|a| lower.contains(&a.to_lowercase()))
+            .any(|allowed| window_title.eq_ignore_ascii_case(allowed))
     }
 
-    pub fn evaluate(&mut self, window_title: &str, action: &ActionKind, now: Instant) -> PolicyDecision {
+    pub fn evaluate(
+        &mut self,
+        window_title: &str,
+        action: &ActionKind,
+        now: Instant,
+    ) -> PolicyDecision {
         if self.is_window_sensitive(window_title) {
             return PolicyDecision::Deny(format!(
                 "Window '{}' matches deny_windows policy",
@@ -88,6 +102,9 @@ impl PolicyEngine {
                 "Window '{}' is not in allow_windows",
                 window_title
             ));
+        }
+        if let Err(reason) = validate_action(action) {
+            return PolicyDecision::Deny(reason);
         }
 
         if let ActionKind::TypeText { text } = action {
@@ -115,17 +132,145 @@ impl PolicyEngine {
     }
 }
 
+/// Validate action values before they can be passed to adb.
+pub fn validate_action(action: &ActionKind) -> Result<(), String> {
+    match action {
+        ActionKind::Click { x, y } if *x > 100_000 || *y > 100_000 => {
+            Err("Click coordinates exceed the supported 100000-pixel limit".into())
+        }
+        ActionKind::TypeText { text } => {
+            if text.len() > 4096 {
+                return Err("Typed text exceeds the 4096-byte limit".into());
+            }
+            if !text.chars().all(|character| {
+                character.is_ascii_alphanumeric()
+                    || matches!(
+                        character,
+                        ' ' | '.' | ',' | '@' | ':' | '+' | '-' | '_' | '/'
+                    )
+            }) {
+                return Err(
+                    "Typed text contains characters unsupported by the safe adb text path".into(),
+                );
+            }
+            Ok(())
+        }
+        ActionKind::KeyCombo { keys } => {
+            const SAFE_KEYS: &[&str] = &[
+                "3",
+                "4",
+                "19",
+                "20",
+                "21",
+                "22",
+                "23",
+                "61",
+                "66",
+                "67",
+                "111",
+                "KEYCODE_HOME",
+                "KEYCODE_BACK",
+                "KEYCODE_DPAD_UP",
+                "KEYCODE_DPAD_DOWN",
+                "KEYCODE_DPAD_LEFT",
+                "KEYCODE_DPAD_RIGHT",
+                "KEYCODE_DPAD_CENTER",
+                "KEYCODE_TAB",
+                "KEYCODE_ENTER",
+                "KEYCODE_DEL",
+                "KEYCODE_ESCAPE",
+            ];
+            if SAFE_KEYS.iter().any(|key| keys.eq_ignore_ascii_case(key)) {
+                Ok(())
+            } else {
+                Err("Key event is not in the safe keyevent allowlist".into())
+            }
+        }
+        ActionKind::Scroll { dy } if !(-1000..=1000).contains(dy) => {
+            Err("Scroll distance must be between -1000 and 1000".into())
+        }
+        ActionKind::Click { .. } | ActionKind::Scroll { .. } => Ok(()),
+    }
+}
+
 fn looks_like_secret(text: &str) -> bool {
     let t = text.trim();
-    if t.starts_with("sk-") || t.starts_with("ghp_") || t.starts_with("AIza") {
+    let lower = t.to_ascii_lowercase();
+    if [
+        "sk-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "aiza",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+    {
         return true;
     }
-    // 6-digit OTP or 16-digit card pattern
-    if t.len() == 6 && t.chars().all(|c| c.is_ascii_digit()) {
+    let assignment = lower.replace(' ', "");
+    if [
+        "password=",
+        "password:",
+        "passwd=",
+        "passwd:",
+        "secret=",
+        "secret:",
+        "api_key=",
+        "api_key:",
+        "apikey=",
+        "apikey:",
+        "access_key=",
+        "access_key:",
+        "token=",
+        "token:",
+        "authorization:",
+        "bearer",
+    ]
+    .iter()
+    .any(|marker| assignment.contains(marker))
+    {
+        return true;
+    }
+    let jwt_parts: Vec<&str> = t.split('.').collect();
+    if jwt_parts.len() == 3
+        && jwt_parts
+            .iter()
+            .all(|part| part.len() >= 8 && part.chars().all(is_base64url))
+    {
+        return true;
+    }
+    let otp_digits: String = t
+        .chars()
+        .filter(|character| character.is_ascii_digit())
+        .collect();
+    if otp_digits.len() == 6
+        && t.chars()
+            .all(|character| character.is_ascii_digit() || matches!(character, ' ' | '-'))
+    {
         return true;
     }
     let digits: usize = t.chars().filter(|c| c.is_ascii_digit()).count();
-    digits >= 13 && digits <= 19 && t.chars().all(|c| c.is_ascii_digit() || c == '-' || c == ' ')
+    if (13..=19).contains(&digits)
+        && t.chars()
+            .all(|c| c.is_ascii_digit() || c == '-' || c == ' ')
+    {
+        return true;
+    }
+    t.len() == 20
+        && t.starts_with("AKIA")
+        && t.chars().all(|character| character.is_ascii_alphanumeric())
+}
+
+fn is_base64url(character: char) -> bool {
+    character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '=')
 }
 
 #[cfg(test)]
@@ -137,11 +282,15 @@ mod tests {
         let mut eng = PolicyEngine::new(PolicyConfig::default());
         let now = Instant::now();
         assert_eq!(
-            eng.evaluate("main.rs - Visual Studio Code", &ActionKind::Click { x: 10, y: 20 }, now),
+            eng.evaluate(
+                "Visual Studio Code",
+                &ActionKind::Click { x: 10, y: 20 },
+                now
+            ),
             PolicyDecision::Allow
         );
         assert!(matches!(
-            eng.evaluate("1Password Vault", &ActionKind::Click { x: 10, y: 20 }, now),
+            eng.evaluate("1Password", &ActionKind::Click { x: 10, y: 20 }, now),
             PolicyDecision::Deny(_)
         ));
         assert!(matches!(
@@ -152,12 +301,20 @@ mod tests {
 
     #[test]
     fn blocks_secret_typing_and_rate_overflow() {
-        let mut cfg = PolicyConfig::default();
-        cfg.max_actions_per_minute = 2;
+        let cfg = PolicyConfig {
+            max_actions_per_minute: 2,
+            ..PolicyConfig::default()
+        };
         let mut eng = PolicyEngine::new(cfg);
         let now = Instant::now();
         assert!(matches!(
-            eng.evaluate("Chrome", &ActionKind::TypeText { text: "482910".into() }, now),
+            eng.evaluate(
+                "Chrome",
+                &ActionKind::TypeText {
+                    text: "482910".into()
+                },
+                now
+            ),
             PolicyDecision::Deny(_)
         ));
         assert_eq!(
@@ -170,6 +327,69 @@ mod tests {
         );
         assert!(matches!(
             eng.evaluate("Chrome", &ActionKind::Click { x: 3, y: 3 }, now),
+            PolicyDecision::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn window_matching_is_exact_case_insensitive_and_deny_takes_precedence() {
+        let mut cfg = PolicyConfig::default();
+        cfg.allow_windows.push("Bank".into());
+        let mut eng = PolicyEngine::new(cfg);
+        let now = Instant::now();
+        assert!(matches!(
+            eng.evaluate("Chrome - Account", &ActionKind::Click { x: 1, y: 1 }, now),
+            PolicyDecision::Deny(_)
+        ));
+        assert!(matches!(
+            eng.evaluate("Bank", &ActionKind::Click { x: 1, y: 1 }, now),
+            PolicyDecision::Deny(_)
+        ));
+        assert_eq!(
+            eng.evaluate("cHrOmE", &ActionKind::Click { x: 1, y: 1 }, now),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn validates_typed_actions_and_detects_obvious_secret_formats() {
+        let mut eng = PolicyEngine::new(PolicyConfig::default());
+        let now = Instant::now();
+        for secret in [
+            "ghp_abcdefghijklmnopqrstuvwxyz123456",
+            "password=not-for-chat",
+            "482 910",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123",
+        ] {
+            assert!(matches!(
+                eng.evaluate(
+                    "Chrome",
+                    &ActionKind::TypeText {
+                        text: secret.into()
+                    },
+                    now
+                ),
+                PolicyDecision::Deny(_)
+            ));
+        }
+        assert!(matches!(
+            eng.evaluate(
+                "Chrome",
+                &ActionKind::KeyCombo {
+                    keys: "HOME; reboot".into()
+                },
+                now
+            ),
+            PolicyDecision::Deny(_)
+        ));
+        assert!(matches!(
+            eng.evaluate(
+                "Chrome",
+                &ActionKind::TypeText {
+                    text: "hello; reboot".into()
+                },
+                now
+            ),
             PolicyDecision::Deny(_)
         ));
     }
