@@ -1,4 +1,4 @@
-//! Line-delimited JSON-RPC 2.0 MCP server for policy and kill-switch controls.
+//! Line-delimited JSON-RPC 2.0 MCP server for advisory policy checks.
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -10,7 +10,7 @@ const PROTOCOL_VERSION: &str = "2024-11-05";
 
 pub struct McpServer {
     engine: PolicyEngine,
-    killswitch: KillSwitch,
+    policy_latch: KillSwitch,
     initialize_seen: bool,
     initialized: bool,
 }
@@ -25,7 +25,7 @@ impl McpServer {
     pub fn new() -> Self {
         Self {
             engine: PolicyEngine::new(PolicyConfig::default()),
-            killswitch: KillSwitch::new(800),
+            policy_latch: KillSwitch::new(800),
             initialize_seen: false,
             initialized: false,
         }
@@ -148,7 +148,7 @@ impl McpServer {
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": { "tools": { "listChanged": false } },
             "serverInfo": { "name": "blindfold", "version": env!("CARGO_PKG_VERSION") },
-            "instructions": "Provides policy checks and a one-way process kill switch. It does not execute UI actions or verify MCP-supplied window labels."
+            "instructions": "Provides advisory policy checks only. It does not execute UI actions or verify MCP-supplied window labels. Its policy latch does not stop actions in another process."
         }))
     }
 
@@ -190,8 +190,11 @@ impl McpServer {
                     serde_json::from_value(call.arguments).map_err(|error| {
                         (-32602, format!("Invalid policy_check arguments: {error}"))
                     })?;
-                if self.killswitch.is_tripped() {
-                    return Ok(tool_result("BLOCKED: kill-switch is tripped", true));
+                if self.policy_latch.is_tripped() {
+                    return Ok(tool_result(
+                        "POLICY_CHECK_BLOCKED: advisory policy latch is tripped; no UI action was executed",
+                        true,
+                    ));
                 }
                 let action = match input.action {
                     ActionInput::Click { x, y } => ActionKind::Click { x, y },
@@ -211,21 +214,21 @@ impl McpServer {
                 };
                 Ok(tool_result(&message, is_error))
             }
-            "trip_killswitch" => {
+            "trip_policy_latch" => {
                 validate_empty_arguments(&call.arguments)?;
-                self.killswitch.trip();
+                self.policy_latch.trip();
                 Ok(tool_result(
-                    "Kill-switch tripped; UI actions are blocked for this process instance",
+                    "Advisory policy latch tripped; this MCP server does not execute UI actions or stop actions in other processes",
                     false,
                 ))
             }
-            "killswitch_status" => {
+            "policy_latch_status" => {
                 validate_empty_arguments(&call.arguments)?;
                 Ok(tool_result(
-                    if self.killswitch.is_tripped() {
-                        "Kill-switch is tripped"
+                    if self.policy_latch.is_tripped() {
+                        "Advisory policy latch is tripped"
                     } else {
-                        "Kill-switch is not tripped"
+                        "Advisory policy latch is not tripped"
                     },
                     false,
                 ))
@@ -276,13 +279,13 @@ fn list_tools(params: Option<&Value>) -> Result<Value, (i64, String)> {
                 }
             },
             {
-                "name": "trip_killswitch",
-                "description": "Permanently trip this process instance's kill switch. There is no remote reset.",
+                "name": "trip_policy_latch",
+                "description": "Stop this MCP process from returning further advisory policy approvals. This does not stop actions in other processes.",
                 "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
             },
             {
-                "name": "killswitch_status",
-                "description": "Report whether this process instance's kill switch has been tripped.",
+                "name": "policy_latch_status",
+                "description": "Report whether this MCP process's advisory policy latch has been tripped.",
                 "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
             }
         ]
@@ -367,6 +370,14 @@ mod tests {
         );
         let tools = listed["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 3);
+        let names = tools
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            ["policy_check", "trip_policy_latch", "policy_latch_status"]
+        );
         assert!(tools[0]["inputSchema"]["properties"]["action"]["oneOf"].is_array());
 
         let invalid = request(
@@ -458,15 +469,19 @@ mod tests {
     }
 
     #[test]
-    fn kill_switch_trips_and_has_no_remote_reset() {
+    fn policy_latch_stops_advisory_checks_and_has_no_reset_tool() {
         let mut server = initialized_server();
-        let trip = call(&mut server, json!(1), "trip_killswitch", json!({}));
+        let trip = call(&mut server, json!(1), "trip_policy_latch", json!({}));
         assert_eq!(trip["result"]["isError"], false);
-        let status = call(&mut server, json!(2), "killswitch_status", json!({}));
+        assert!(trip["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("does not execute UI actions"));
+        let status = call(&mut server, json!(2), "policy_latch_status", json!({}));
         assert!(status["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("tripped"));
+            .contains("latch is tripped"));
         let denied = call(
             &mut server,
             json!(3),
@@ -474,8 +489,8 @@ mod tests {
             json!({ "window_title": "Chrome", "action": { "type": "click", "x": 1, "y": 1 } }),
         );
         assert_eq!(denied["result"]["isError"], true);
-        let reset = call(&mut server, json!(4), "reset_killswitch", json!({}));
+        let reset = call(&mut server, json!(4), "reset_policy_latch", json!({}));
         assert_eq!(reset["error"]["code"], -32602);
-        assert!(server.killswitch.is_tripped());
+        assert!(server.policy_latch.is_tripped());
     }
 }
