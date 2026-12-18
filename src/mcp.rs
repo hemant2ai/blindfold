@@ -199,15 +199,16 @@ impl McpServer {
                     ActionInput::KeyCombo { keys } => ActionKind::KeyCombo { keys },
                     ActionInput::Scroll { dy } => ActionKind::Scroll { dy },
                 };
-                let message = match self.engine.evaluate(
-                    &input.window_title,
-                    &action,
-                    std::time::Instant::now(),
-                ) {
-                    PolicyDecision::Allow => "ALLOW: policy accepted the supplied label and action (identity not verified)".into(),
-                    PolicyDecision::Deny(reason) => format!("DENY: {reason}"),
+                let (message, is_error) = match self
+                    .engine
+                    .evaluate_policy(&input.window_title, &action)
+                {
+                    PolicyDecision::Allow => (
+                        "POLICY_ACCEPTED_UNVERIFIED_IDENTITY: advisory decision only; action was not executed".into(),
+                        false,
+                    ),
+                    PolicyDecision::Deny(reason) => (format!("POLICY_DENIED: {reason}"), true),
                 };
-                let is_error = message.starts_with("DENY:");
                 Ok(tool_result(&message, is_error))
             }
             "trip_killswitch" => {
@@ -391,7 +392,7 @@ mod tests {
         assert!(allow["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
-            .starts_with("ALLOW:"));
+            .starts_with("POLICY_ACCEPTED_UNVERIFIED_IDENTITY:"));
 
         let deny = call(
             &mut server,
@@ -403,7 +404,35 @@ mod tests {
         assert!(deny["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
-            .starts_with("DENY:"));
+            .starts_with("POLICY_DENIED:"));
+    }
+
+    #[test]
+    fn advisory_policy_calls_do_not_consume_action_rate_budget() {
+        let mut server = initialized_server();
+        server.engine.cfg.max_actions_per_minute = 1;
+        for id in 1..=5 {
+            let response = call(
+                &mut server,
+                json!(id),
+                "policy_check",
+                json!({ "window_title": "Chrome", "action": { "type": "click", "x": 1, "y": 1 } }),
+            );
+            assert_eq!(response["result"]["isError"], false);
+        }
+        let action = ActionKind::Click { x: 1, y: 1 };
+        assert_eq!(
+            server
+                .engine
+                .authorize_action("Chrome", &action, std::time::Instant::now()),
+            PolicyDecision::Allow
+        );
+        assert!(matches!(
+            server
+                .engine
+                .authorize_action("Chrome", &action, std::time::Instant::now()),
+            PolicyDecision::Deny(reason) if reason.contains("Rate limit")
+        ));
     }
 
     #[test]

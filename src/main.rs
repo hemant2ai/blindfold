@@ -2,7 +2,6 @@ use std::env;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::process;
-use std::time::Instant;
 
 use blindfold::mcp::McpServer;
 use blindfold::platform::get_windows_foreground_title;
@@ -60,9 +59,8 @@ fn main() {
         }
         "active-window" => match get_windows_foreground_title() {
             Ok(title) => {
-                let mut engine = PolicyEngine::new(PolicyConfig::default());
-                let decision =
-                    engine.evaluate(&title, &ActionKind::Click { x: 0, y: 0 }, Instant::now());
+                let engine = PolicyEngine::new(PolicyConfig::default());
+                let decision = engine.evaluate_policy(&title, &ActionKind::Click { x: 0, y: 0 });
                 println!("window={:?} decision={:?}", title, decision);
             }
             Err(error) => {
@@ -149,8 +147,8 @@ fn main() {
                     process::exit(2);
                 }
             };
-            let mut engine = PolicyEngine::new(PolicyConfig::default());
-            match engine.evaluate(&args[1], &action, Instant::now()) {
+            let engine = PolicyEngine::new(PolicyConfig::default());
+            match engine.evaluate_policy(&args[1], &action) {
                 PolicyDecision::Allow => println!("ALLOW: policy accepted the supplied label"),
                 PolicyDecision::Deny(reason) => {
                     eprintln!("BLOCKED: {reason}");

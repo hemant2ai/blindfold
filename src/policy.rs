@@ -85,12 +85,7 @@ impl PolicyEngine {
             .any(|allowed| window_title.eq_ignore_ascii_case(allowed))
     }
 
-    pub fn evaluate(
-        &mut self,
-        window_title: &str,
-        action: &ActionKind,
-        now: Instant,
-    ) -> PolicyDecision {
+    pub fn evaluate_policy(&self, window_title: &str, action: &ActionKind) -> PolicyDecision {
         if self.is_window_sensitive(window_title) {
             return PolicyDecision::Deny(format!(
                 "Window '{}' matches deny_windows policy",
@@ -113,6 +108,19 @@ impl PolicyEngine {
             }
         }
 
+        PolicyDecision::Allow
+    }
+
+    /// Evaluate an action and consume one rate-limit slot for an execution attempt.
+    pub fn authorize_action(
+        &mut self,
+        window_title: &str,
+        action: &ActionKind,
+        now: Instant,
+    ) -> PolicyDecision {
+        if let PolicyDecision::Deny(reason) = self.evaluate_policy(window_title, action) {
+            return PolicyDecision::Deny(reason);
+        }
         let cutoff = now.checked_sub(Duration::from_secs(60)).unwrap_or(now);
         while let Some(&front) = self.recent_actions.front() {
             if front < cutoff {
@@ -279,22 +287,17 @@ mod tests {
 
     #[test]
     fn enforces_window_allowlist_and_denylist() {
-        let mut eng = PolicyEngine::new(PolicyConfig::default());
-        let now = Instant::now();
+        let eng = PolicyEngine::new(PolicyConfig::default());
         assert_eq!(
-            eng.evaluate(
-                "Visual Studio Code",
-                &ActionKind::Click { x: 10, y: 20 },
-                now
-            ),
+            eng.evaluate_policy("Visual Studio Code", &ActionKind::Click { x: 10, y: 20 }),
             PolicyDecision::Allow
         );
         assert!(matches!(
-            eng.evaluate("1Password", &ActionKind::Click { x: 10, y: 20 }, now),
+            eng.evaluate_policy("1Password", &ActionKind::Click { x: 10, y: 20 }),
             PolicyDecision::Deny(_)
         ));
         assert!(matches!(
-            eng.evaluate("Unknown App", &ActionKind::Click { x: 10, y: 20 }, now),
+            eng.evaluate_policy("Unknown App", &ActionKind::Click { x: 10, y: 20 }),
             PolicyDecision::Deny(_)
         ));
     }
@@ -308,25 +311,24 @@ mod tests {
         let mut eng = PolicyEngine::new(cfg);
         let now = Instant::now();
         assert!(matches!(
-            eng.evaluate(
+            eng.evaluate_policy(
                 "Chrome",
                 &ActionKind::TypeText {
                     text: "482910".into()
-                },
-                now
+                }
             ),
             PolicyDecision::Deny(_)
         ));
         assert_eq!(
-            eng.evaluate("Chrome", &ActionKind::Click { x: 1, y: 1 }, now),
+            eng.authorize_action("Chrome", &ActionKind::Click { x: 1, y: 1 }, now),
             PolicyDecision::Allow
         );
         assert_eq!(
-            eng.evaluate("Chrome", &ActionKind::Click { x: 2, y: 2 }, now),
+            eng.authorize_action("Chrome", &ActionKind::Click { x: 2, y: 2 }, now),
             PolicyDecision::Allow
         );
         assert!(matches!(
-            eng.evaluate("Chrome", &ActionKind::Click { x: 3, y: 3 }, now),
+            eng.authorize_action("Chrome", &ActionKind::Click { x: 3, y: 3 }, now),
             PolicyDecision::Deny(_)
         ));
     }
@@ -335,26 +337,24 @@ mod tests {
     fn window_matching_is_exact_case_insensitive_and_deny_takes_precedence() {
         let mut cfg = PolicyConfig::default();
         cfg.allow_windows.push("Bank".into());
-        let mut eng = PolicyEngine::new(cfg);
-        let now = Instant::now();
+        let eng = PolicyEngine::new(cfg);
         assert!(matches!(
-            eng.evaluate("Chrome - Account", &ActionKind::Click { x: 1, y: 1 }, now),
+            eng.evaluate_policy("Chrome - Account", &ActionKind::Click { x: 1, y: 1 }),
             PolicyDecision::Deny(_)
         ));
         assert!(matches!(
-            eng.evaluate("Bank", &ActionKind::Click { x: 1, y: 1 }, now),
+            eng.evaluate_policy("Bank", &ActionKind::Click { x: 1, y: 1 }),
             PolicyDecision::Deny(_)
         ));
         assert_eq!(
-            eng.evaluate("cHrOmE", &ActionKind::Click { x: 1, y: 1 }, now),
+            eng.evaluate_policy("cHrOmE", &ActionKind::Click { x: 1, y: 1 }),
             PolicyDecision::Allow
         );
     }
 
     #[test]
     fn validates_typed_actions_and_detects_obvious_secret_formats() {
-        let mut eng = PolicyEngine::new(PolicyConfig::default());
-        let now = Instant::now();
+        let eng = PolicyEngine::new(PolicyConfig::default());
         for secret in [
             "ghp_abcdefghijklmnopqrstuvwxyz123456",
             "password=not-for-chat",
@@ -362,35 +362,58 @@ mod tests {
             "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123",
         ] {
             assert!(matches!(
-                eng.evaluate(
+                eng.evaluate_policy(
                     "Chrome",
                     &ActionKind::TypeText {
                         text: secret.into()
-                    },
-                    now
+                    }
                 ),
                 PolicyDecision::Deny(_)
             ));
         }
         assert!(matches!(
-            eng.evaluate(
+            eng.evaluate_policy(
                 "Chrome",
                 &ActionKind::KeyCombo {
                     keys: "HOME; reboot".into()
-                },
-                now
+                }
             ),
             PolicyDecision::Deny(_)
         ));
         assert!(matches!(
-            eng.evaluate(
+            eng.evaluate_policy(
                 "Chrome",
                 &ActionKind::TypeText {
                     text: "hello; reboot".into()
-                },
-                now
+                }
             ),
             PolicyDecision::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn advisory_evaluation_does_not_consume_execution_rate_budget() {
+        let cfg = PolicyConfig {
+            max_actions_per_minute: 1,
+            ..PolicyConfig::default()
+        };
+        let mut engine = PolicyEngine::new(cfg);
+        let action = ActionKind::Click { x: 1, y: 1 };
+        let now = Instant::now();
+
+        for _ in 0..5 {
+            assert_eq!(
+                engine.evaluate_policy("Chrome", &action),
+                PolicyDecision::Allow
+            );
+        }
+        assert_eq!(
+            engine.authorize_action("Chrome", &action, now),
+            PolicyDecision::Allow
+        );
+        assert!(matches!(
+            engine.authorize_action("Chrome", &action, now),
+            PolicyDecision::Deny(reason) if reason.contains("Rate limit")
         ));
     }
 }

@@ -56,11 +56,6 @@ where
     validate_action(action).map_err(|reason| format!("BLOCKED: {reason}"))?;
 
     let args = adb_arguments(action);
-    match engine.evaluate(expected_package, action, Instant::now()) {
-        PolicyDecision::Deny(reason) => return Err(format!("BLOCKED: {}", reason)),
-        PolicyDecision::Allow => {}
-    }
-
     let actual_package = query_foreground().map_err(|error| {
         format!("BLOCKED: unable to verify Android foreground package: {error}")
     })?;
@@ -75,7 +70,14 @@ where
     }
 
     if dry_run {
+        if let PolicyDecision::Deny(reason) = engine.evaluate_policy(&actual_package, action) {
+            return Err(format!("BLOCKED: {reason}"));
+        }
         return Ok(format!("dry-run: adb {}", args.join(" ")));
+    }
+    match engine.authorize_action(&actual_package, action, Instant::now()) {
+        PolicyDecision::Deny(reason) => return Err(format!("BLOCKED: {reason}")),
+        PolicyDecision::Allow => {}
     }
     execute(&args)?;
     Ok(format!("executed: adb {}", args.join(" ")))
@@ -237,5 +239,56 @@ mod tests {
             |_| panic!("invalid action must not execute adb"),
         );
         assert!(result.unwrap_err().contains("not in the safe keyevent"));
+    }
+
+    #[test]
+    fn dry_runs_do_not_consume_quota_but_execution_attempts_do() {
+        let cfg = PolicyConfig {
+            max_actions_per_minute: 1,
+            ..PolicyConfig::default()
+        };
+        let mut engine = PolicyEngine::new(cfg);
+        let killswitch = KillSwitch::new(800);
+        let action = ActionKind::Click { x: 5, y: 7 };
+
+        for _ in 0..3 {
+            assert!(dispatch_android_action_with(
+                &mut engine,
+                &killswitch,
+                "com.android.chrome",
+                &action,
+                true,
+                || Ok("com.android.chrome".into()),
+                |_| panic!("dry-run must not invoke adb"),
+            )
+            .is_ok());
+        }
+
+        let failed_attempt = dispatch_android_action_with(
+            &mut engine,
+            &killswitch,
+            "com.android.chrome",
+            &action,
+            false,
+            || Ok("com.android.chrome".into()),
+            |_| Err("adb unavailable".into()),
+        );
+        assert_eq!(failed_attempt.unwrap_err(), "adb unavailable");
+
+        let mut executed_again = false;
+        let rate_limited = dispatch_android_action_with(
+            &mut engine,
+            &killswitch,
+            "com.android.chrome",
+            &action,
+            false,
+            || Ok("com.android.chrome".into()),
+            |_| {
+                executed_again = true;
+                Ok(())
+            },
+        );
+        assert!(rate_limited.unwrap_err().contains("Rate limit"));
+        assert!(!executed_again);
     }
 }

@@ -24,7 +24,7 @@ There is no config file or CLI policy override. Library users can construct `Pol
 
 Run `blindfold mcp` as a line-delimited JSON-RPC 2.0 stdio server. It implements MCP initialization, `ping`, `tools/list`, and `tools/call`. The exposed tools are:
 
-- `policy_check`: evaluate a caller-supplied label and typed action. It does not verify the label or execute the action.
+- `policy_check`: evaluate a caller-supplied label and typed action. Its result is explicitly advisory (`POLICY_ACCEPTED_UNVERIFIED_IDENTITY` or `POLICY_DENIED`); it does not verify the label, execute the action, or consume the action-rate budget.
 - `trip_killswitch`: trip the current process's one-way kill switch.
 - `killswitch_status`: report the current process's kill-switch state.
 
@@ -34,11 +34,11 @@ There is deliberately no remote reset tool. The kill switch is process state; th
 
 The Rust library's `dispatch_android_action` is the only implemented `adb shell input` path. It validates the action, queries `adb shell dumpsys window windows` for `mCurrentFocus`, parses the foreground package, requires it to exactly match the caller's expected package, and then applies policy before dispatch. Query errors, unparseable identities, and mismatches fail closed. For example, an allowed Chrome package can be specified as `com.android.chrome`.
 
-This package check depends on the connected device's Android `dumpsys` output and is not an OS-level security guarantee. The bridge has unit tests using an injected query/command runner; tests do not require a physical device. No MCP tool invokes this bridge.
+This package check depends on the connected device's Android `dumpsys` output and is not atomic with the later input command: the foreground app could change after verification and before ADB acts. It is not an OS-level security guarantee. The bridge has unit tests using an injected query/command runner; tests do not require a physical device. No MCP tool invokes this bridge.
 
 ## Implemented scope and limitations
 
-- Exact, case-insensitive window/package-label allow/deny policy with deny precedence, a per-minute action cap, action-value validation, and heuristic blocks for several obvious secret formats. Secret detection is incomplete and can have false positives or false negatives.
+- Exact, case-insensitive window/package-label allow/deny policy with deny precedence, a per-minute action-attempt cap, action-value validation, and heuristic blocks for several obvious secret formats. Advisory policy checks and dry runs do not consume the cap; the Android dispatcher records an attempt when it authorizes execution. Secret detection is incomplete and can have false positives or false negatives.
 - In-memory RGBA region redaction and bounded uncompressed 32-bit BMP read/write. BMP dimensions and data bounds are validated; frames are limited to 256 MiB. Redaction regions are supplied manually; there is no capture pipeline or automatic PII detection.
 - Windows foreground-title query and Android `adb` package query are best-effort platform integrations. The Windows title is not a verified application identity.
 - The Android bridge supports a constrained set of adb input actions. It is not a general desktop automation API, and it does not provide DXGI capture, OCR, scrcpy decoding, or a keyboard hook.
