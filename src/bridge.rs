@@ -47,7 +47,7 @@ fn dispatch_android_action_with<Q, E>(
     execute: E,
 ) -> Result<String, String>
 where
-    Q: FnOnce() -> Result<String, String>,
+    Q: FnMut() -> Result<String, String>,
     E: FnOnce(&[String]) -> Result<(), String>,
 {
     if killswitch.is_tripped() {
@@ -56,6 +56,7 @@ where
     validate_action(action).map_err(|reason| format!("BLOCKED: {reason}"))?;
 
     let args = adb_arguments(action);
+    let mut query_foreground = query_foreground;
     let actual_package = query_foreground().map_err(|error| {
         format!("BLOCKED: unable to verify Android foreground package: {error}")
     })?;
@@ -75,7 +76,24 @@ where
         }
         return Ok(format!("dry-run: adb {}", args.join(" ")));
     }
-    match engine.authorize_action(&actual_package, action, Instant::now()) {
+    if let PolicyDecision::Deny(reason) = engine.evaluate_policy(&actual_package, action) {
+        return Err(format!("BLOCKED: {reason}"));
+    }
+
+    let confirmed_package = query_foreground().map_err(|error| {
+        format!("BLOCKED: unable to re-verify Android foreground package: {error}")
+    })?;
+    if confirmed_package != actual_package || confirmed_package != expected_package {
+        return Err(format!(
+            "BLOCKED: Android foreground package changed before execution (initial '{}', confirmed '{}')",
+            actual_package, confirmed_package
+        ));
+    }
+    if killswitch.is_tripped() {
+        return Err("BLOCKED: process kill-switch is tripped".into());
+    }
+
+    match engine.authorize_action(&confirmed_package, action, Instant::now()) {
         PolicyDecision::Deny(reason) => return Err(format!("BLOCKED: {reason}")),
         PolicyDecision::Allow => {}
     }
@@ -209,6 +227,53 @@ mod tests {
             },
         );
         assert_eq!(result.unwrap_err(), "simulated adb failure");
+
+        let query_count = Cell::new(0);
+        let changed_foreground = dispatch_android_action_with(
+            &mut eng,
+            &fresh_switch,
+            "com.android.chrome",
+            &ActionKind::Click { x: 100, y: 200 },
+            false,
+            || {
+                let count = query_count.get();
+                query_count.set(count + 1);
+                Ok(if count == 0 {
+                    "com.android.chrome"
+                } else {
+                    "com.termux"
+                }
+                .into())
+            },
+            |_| panic!("changed foreground must block adb"),
+        );
+        assert!(changed_foreground
+            .unwrap_err()
+            .contains("changed before execution"));
+        assert_eq!(query_count.get(), 2);
+
+        let query_count = Cell::new(0);
+        let failed_reverification = dispatch_android_action_with(
+            &mut eng,
+            &fresh_switch,
+            "com.android.chrome",
+            &ActionKind::Click { x: 100, y: 200 },
+            false,
+            || {
+                let count = query_count.get();
+                query_count.set(count + 1);
+                if count == 0 {
+                    Ok("com.android.chrome".into())
+                } else {
+                    Err("device query failed".into())
+                }
+            },
+            |_| panic!("failed re-verification must block adb"),
+        );
+        assert!(failed_reverification
+            .unwrap_err()
+            .contains("unable to re-verify"));
+        assert_eq!(query_count.get(), 2);
 
         fresh_switch.trip();
         let killed = dispatch_android_action_with(

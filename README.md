@@ -25,16 +25,16 @@ There is no config file or CLI policy override. Library users can construct `Pol
 Run `blindfold mcp` as a line-delimited JSON-RPC 2.0 stdio server. It implements MCP initialization, `ping`, `tools/list`, and `tools/call`. The exposed tools are:
 
 - `policy_check`: evaluate a caller-supplied label and typed action. Its result is explicitly advisory (`POLICY_ACCEPTED_UNVERIFIED_IDENTITY` or `POLICY_DENIED`); it does not verify the label, execute the action, or consume the action-rate budget.
-- `trip_killswitch`: trip the current process's one-way kill switch.
-- `killswitch_status`: report the current process's kill-switch state.
+- `trip_policy_latch`: stop this MCP process from returning further advisory policy approvals.
+- `policy_latch_status`: report the advisory policy latch state.
 
-There is deliberately no remote reset tool. The kill switch is process state; this repository does not install a global keyboard hook or hardware switch, so double-Escape is not detected automatically. MCP does not expose action execution.
+There is deliberately no remote reset tool. The MCP policy latch only blocks advisory checks in that MCP process; it does not stop actions in a separate process and is not an operator kill switch. The Android library dispatcher accepts a `KillSwitch` instance from its embedding application, which can trip that same instance programmatically. This repository does not install a local keyboard hook or hardware switch, so double-Escape is not detected automatically. MCP does not expose action execution.
 
 ## Android action bridge
 
-The Rust library's `dispatch_android_action` is the only implemented `adb shell input` path. It validates the action, queries `adb shell dumpsys window windows` for `mCurrentFocus`, parses the foreground package, requires it to exactly match the caller's expected package, and then applies policy before dispatch. Query errors, unparseable identities, and mismatches fail closed. For example, an allowed Chrome package can be specified as `com.android.chrome`.
+The Rust library's `dispatch_android_action` is the only implemented `adb shell input` path. It validates the action, queries `adb shell dumpsys window windows` for `mCurrentFocus`, parses the foreground package, requires it to exactly match the caller's expected package, and applies policy before dispatch. For real actions it queries and compares the foreground package a second time immediately before authorization and execution. Query errors, unparseable identities, and mismatches fail closed. For example, an allowed Chrome package can be specified as `com.android.chrome`.
 
-This package check depends on the connected device's Android `dumpsys` output and is not atomic with the later input command: the foreground app could change after verification and before ADB acts. It is not an OS-level security guarantee. The bridge has unit tests using an injected query/command runner; tests do not require a physical device. No MCP tool invokes this bridge.
+These package checks depend on the connected device's Android `dumpsys` output and are not atomic with the later input command: the foreground app could still change after the final verification and before ADB acts. The second query narrows but does not eliminate this TOCTOU race, so this is not an OS-level security guarantee. The bridge has unit tests using an injected query/command runner; tests do not require a physical device. No MCP tool invokes this bridge.
 
 ## Implemented scope and limitations
 
