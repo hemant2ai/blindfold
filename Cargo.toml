@@ -1,0 +1,8 @@
+[package]
+name = "blindfold"
+version = "0.1.0"
+edition = "2021"
+description = "Capability-gated, on-device PII-redacting computer-use safety runtime for Windows and Android (adb/scrcpy)"
+license = "Apache-2.0"
+
+[dependencies]
